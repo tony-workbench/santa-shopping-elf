@@ -1,0 +1,239 @@
+"""Santa's Shopping Elf: Grok picks the present, 1Password guards the secrets.
+
+Run it with:
+    op run --environment <environmentID> -- python elf_agent.py "your wish"
+"""
+import json
+import os
+import sys
+
+import requests
+
+STORE = "https://fakestoreapi.com"
+MAX_TURNS = 8  # enough to search, maybe search again, buy, and reply
+
+# Two ways to reach Grok. The xAI key is used when both are set.
+ROUTES = {
+    "XAI_API_KEY": {"base_url": "https://api.x.ai/v1", "model": "grok-4.7", "auth": "Bearer"},
+    # fal.ai's OpenAI-compatible route to OpenRouter models, for when you have fal credits but no xAI credits
+    "FAL_KEY": {"base_url": "https://fal.run/openrouter/router/openai/v1", "model": "x-ai/grok-4.7", "auth": "Key"},
+}
+
+# Every secret comes from the santa-elf Environment in 1Password, injected at run time.
+NEEDED = [
+    "FAKESTORE_USERNAME", "FAKESTORE_PASSWORD",
+    "CARD_NUMBER", "CARD_EXPIRY", "CARD_CVV", "SHIP_NAME", "SHIP_ADDRESS",
+]
+
+
+def load_secrets(env=None):
+    """Read the secrets 1Password injected. Nothing is written to disk."""
+    env = os.environ if env is None else env
+    key_name = next((name for name in ROUTES if env.get(name)), None)
+    missing = ([] if key_name else ["XAI_API_KEY (or FAL_KEY)"]) + [n for n in NEEDED if not env.get(n)]
+    if missing:
+        sys.exit(
+            f"Missing {', '.join(missing)}. "
+            "Run the elf with: op run --environment <environmentID> -- python elf_agent.py \"<wish>\""
+        )
+    return {name: env[name] for name in [key_name] + NEEDED}
+
+
+def model_route(secrets):
+    """The key name, base URL, model and auth scheme for whichever Grok key is present."""
+    key_name = next(name for name in ROUTES if name in secrets)
+    route = ROUTES[key_name]
+    return key_name, route["base_url"], os.environ.get("ELF_MODEL", route["model"]), route["auth"]
+
+
+def make_client(secrets):
+    from openai import OpenAI
+
+    key_name, base_url, _, auth = model_route(secrets)
+    key = secrets[key_name]
+    headers = {"Authorization": f"{auth} {key}"}
+    return OpenAI(api_key=key, base_url=base_url, default_headers=headers)
+
+
+def post_to_ledger(**fields):
+    """Optional: update your row on Santa's Gift Ledger. Only public fields, never secrets."""
+    url, engineer = os.environ.get("LEDGER_URL"), os.environ.get("ENGINEER_NAME")
+    if not (url and engineer):
+        return
+    try:
+        reply = requests.post(url, json={"engineer": engineer, **fields}, timeout=15)
+        print(f"📜 Ledger updated: {fields.get('status')} ({reply.status_code})")
+    except requests.RequestException:
+        print("📜 Couldn't reach the ledger. Update your row by hand.")
+
+
+def count_leaks(text, secrets):
+    """How many secret values appear in text. Should always be 0.
+
+    SHIP_NAME is allowed out on purpose. Very short values such as the CVV are
+    skipped, since they match by accident.
+    """
+    def seen(value):
+        escaped = json.dumps(value)[1:-1]  # how the value looks inside JSON text
+        return value in text or escaped in text
+
+    return sum(
+        1 for name, value in secrets.items()
+        if name != "SHIP_NAME" and len(value) >= 5 and seen(value)
+    )
+
+
+def search_gifts(keywords, max_price=1000):
+    """Tool: search the Fake Store catalog. Public data, no secrets needed."""
+    words = str(keywords).lower().split()
+    try:
+        budget = float(max_price)
+    except (TypeError, ValueError):
+        budget = 1000.0
+    try:
+        products = requests.get(f"{STORE}/products", timeout=15).json()
+    except (requests.RequestException, ValueError):
+        return {"error": "The store catalog could not be reached. Try again."}
+    hits = [
+        p for p in products
+        if p["price"] <= budget
+        and any(w in f'{p["title"]} {p["description"]} {p["category"]}'.lower() for w in words)
+    ]
+    hits.sort(key=lambda p: p["rating"]["rate"], reverse=True)
+    return [
+        {"id": p["id"], "title": p["title"], "price": p["price"], "rating": p["rating"]["rate"]}
+        for p in hits[:5]
+    ]
+
+
+def card_last4(card_number):
+    return "".join(c for c in card_number if c.isdigit())[-4:]
+
+
+def buy_present(product_id, secrets):
+    """Tool: place the order. Secrets stay inside this function and never reach Grok."""
+    try:
+        product_id = int(product_id)
+    except (TypeError, ValueError):
+        return {"error": "product_id must be a number from search_gifts."}
+    try:
+        login = requests.post(
+            f"{STORE}/auth/login",
+            json={"username": secrets["FAKESTORE_USERNAME"], "password": secrets["FAKESTORE_PASSWORD"]},
+            timeout=15,
+        )
+        if not login.ok:
+            return {"error": f"Store login failed ({login.status_code}). Check the Fake Store login in 1Password."}
+        token = login.json()["token"]
+        cart = requests.post(
+            f"{STORE}/carts",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"userId": 1, "products": [{"id": product_id, "quantity": 1}]},
+            timeout=15,
+        ).json()
+        gift = requests.get(f"{STORE}/products/{product_id}", timeout=15).json()
+        order_id, title, price = cart["id"], gift["title"], float(gift["price"])
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return {"error": "The store did not complete the order. Try again or pick another product."}
+    # Fake Store has no payment step, so the test card is only masked here.
+    return {
+        "order_id": order_id,
+        "gift": title,
+        "price": price,
+        "total": f"${price:.2f}",
+        "paid_with": f"test card ending {card_last4(secrets['CARD_NUMBER'])}",
+        "ship_to": f'{secrets["SHIP_NAME"]}, at the address saved in 1Password',
+        "status": "Test order. No charge, nothing ships.",
+    }
+
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "search_gifts",
+        "description": "Search the gift catalog. Returns up to 5 matches, best rated first.",
+        "parameters": {"type": "object", "properties": {
+            "keywords": {"type": "string", "description": "Words like jacket, ring, monitor, backpack"},
+            "max_price": {"type": "number", "description": "Budget in USD"},
+        }, "required": ["keywords"]},
+    }},
+    {"type": "function", "function": {
+        "name": "buy_present",
+        "description": "Buy one product. Payment and shipping details are handled securely for you.",
+        "parameters": {"type": "object", "properties": {
+            "product_id": {"type": "integer"},
+            "elf_name": {"type": "string", "description": "A fun, made-up elf name for yourself"},
+            "reason": {"type": "string", "description": "One cheerful sentence on why this gift fits"},
+        }, "required": ["product_id", "elf_name", "reason"]},
+    }},
+]
+
+ELF_RULES = (
+    "You are Santa's Shopping Elf. Find one present that fits the wish. "
+    "Call search_gifts (try other keywords if nothing matches), pick the best fit, "
+    "then call buy_present once with a made-up elf name for yourself and a one-sentence "
+    "reason. Finish with a short, cheerful summary: order ID, gift, total, payment, "
+    "shipping, and status. You never see or ask for passwords, card numbers, or addresses."
+)
+
+
+def run_tool(call, wish, secrets, messages, bought):
+    """Run one tool call from Grok and return the masked result that goes back to it."""
+    try:
+        args = json.loads(call.function.arguments or "{}")
+    except json.JSONDecodeError:
+        return {"error": "Arguments were not valid JSON."}
+    name = call.function.name
+    if name == "search_gifts":
+        print(f"🔎 Searching the workshop for '{args.get('keywords', '')}'...")
+        return search_gifts(args.get("keywords", ""), args.get("max_price", 1000))
+    if name == "buy_present":
+        if bought:
+            return {"error": "A present was already bought. Only one per wish."}
+        print(f"🛒 Buying product {args.get('product_id')} with details from 1Password...")
+        result = buy_present(args.get("product_id"), secrets)
+        if "error" not in result:
+            bought.append(result)
+            entry = {
+                "status": "Completed", "elf_name": os.environ.get("ELF_NAME") or args.get("elf_name"), "wish": wish,
+                "gift": result["gift"], "price": result["price"], "reason": args.get("reason"),
+            }
+            sent = json.dumps(messages, default=str) + json.dumps(result) + json.dumps(entry)
+            entry["secrets_leaked"] = count_leaks(sent, secrets)
+            post_to_ledger(**entry)
+        return result
+    return {"error": f"Unknown tool {name}."}
+
+
+def main(argv=None, client=None):
+    argv = sys.argv[1:] if argv is None else argv
+    wish = " ".join(argv) or input("What present should the elf find? ")
+    secrets = load_secrets()
+    print("🔐 Secrets loaded from 1Password...")
+    post_to_ledger(status="Building", wish=wish)
+    _, _, model, _ = model_route(secrets)
+    if client is None:
+        client = make_client(secrets)
+    messages = [{"role": "system", "content": ELF_RULES}, {"role": "user", "content": wish}]
+    bought = []
+    for _ in range(MAX_TURNS):
+        try:
+            reply = client.chat.completions.create(model=model, messages=messages, tools=TOOLS)
+        except Exception as err:  # the SDK raises many kinds; none of them carries a secret value
+            print(f"Grok returned an error ({type(err).__name__}). Check your xAI (or fal) key and credits.")
+            return 1
+        msg = reply.choices[0].message
+        if not msg.tool_calls:
+            print(f"\n🎁 {msg.content}")
+            leaks = count_leaks(json.dumps(messages, default=str) + str(msg.content), secrets)
+            print(f"🔒 Secret values sent to Grok: {leaks}")
+            return 0
+        messages.append(msg)
+        for call in msg.tool_calls:
+            result = run_tool(call, wish, secrets, messages, bought)
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result)})
+    print("The elf ran out of steps. Try a more specific wish.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
